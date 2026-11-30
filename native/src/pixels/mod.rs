@@ -165,8 +165,8 @@ impl PixelStream {
         if !self.canvas.has_finished() {
             return None;
         }
-        let (width, height) = self.canvas.size();
-        Some(encode(width, height, self.canvas.take_finished(), codec))
+        let rects = self.canvas.take_finished();
+        Some(encode(&self.canvas, &rects, codec))
     }
 
     /// Handles one command; returns the reply for the app, if any.
@@ -251,34 +251,45 @@ impl PixelStream {
 }
 
 /// One pixel update: frame size, then each rectangle with its pixels.
-fn encode(width: u32, height: u32, rects: Vec<(canvas::Rect, Vec<u8>)>, codec: Codec) -> Vec<u8> {
-    let flags = if codec == Codec::Deflate { FLAG_DEFLATE } else { 0 };
-    let size: usize = rects.iter().map(|(_, data)| 12 + data.len()).sum();
-    let mut out = Vec::with_capacity(8 + size);
+fn encode(canvas: &canvas::Canvas, rects: &[canvas::Rect], codec: Codec) -> Vec<u8> {
+    use std::io::Write;
+
+    let (width, height) = canvas.size();
+    let mut capacity = 8 + 12 * rects.len();
+    if codec == Codec::Raw {
+        capacity += rects.iter().map(|rect| rect.w as usize * rect.h as usize * 4).sum::<usize>();
+    }
+    let mut out = Vec::with_capacity(capacity);
     out.push(KIND_PIXELS);
-    out.push(flags);
+    out.push(if codec == Codec::Deflate { FLAG_DEFLATE } else { 0 });
     out.extend_from_slice(&(width as u16).to_le_bytes());
     out.extend_from_slice(&(height as u16).to_le_bytes());
     out.extend_from_slice(&(rects.len() as u16).to_le_bytes());
-    for (rect, data) in rects {
+    for &rect in rects {
         for value in [rect.x, rect.y, rect.w, rect.h] {
             out.extend_from_slice(&(value as u16).to_le_bytes());
         }
-        let data = match codec {
-            Codec::Raw => data,
-            Codec::Deflate => deflate(&data),
-        };
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&data);
+        let length_at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        let pixels = canvas.pixel_slices(rect);
+        match codec {
+            Codec::Raw => {
+                for slice in pixels {
+                    out.extend_from_slice(slice);
+                }
+            }
+            Codec::Deflate => {
+                let mut encoder = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::fast());
+                for slice in pixels {
+                    encoder.write_all(slice).expect("writing to a Vec");
+                }
+                encoder.finish().expect("writing to a Vec");
+            }
+        }
+        let len = (out.len() - length_at - 4) as u32;
+        out[length_at..length_at + 4].copy_from_slice(&len.to_le_bytes());
     }
     out
-}
-
-fn deflate(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut encoder = flate2::write::DeflateEncoder::new(Vec::with_capacity(data.len() / 4), flate2::Compression::fast());
-    let _ = encoder.write_all(data);
-    encoder.finish().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -480,6 +491,26 @@ mod tests {
                 codec.as_str(),
                 data.len()
             );
+        }
+    }
+
+    #[test]
+    fn each_narrow_rectangle_has_its_own_deflate_stream() {
+        use std::io::Read;
+        let mut stream = stream();
+        let left = image("a=T,i=1,q=2", 2, 3, RED);
+        let right = image("a=T,i=2,q=2", 3, 2, GREEN);
+        stream.feed(format!("\x1b[?2026h{left}\x1b[2;3H{right}\x1b[?2026l").as_bytes());
+        let update = decode(&stream.take_update(Codec::Deflate).unwrap());
+        assert_eq!(update.rects.len(), 2);
+        for (rect, bounds_expected, rgba) in [
+            (&update.rects[0], [0, 0, 2, 3], RED),
+            (&update.rects[1], [20, 10, 3, 2], GREEN),
+        ] {
+            assert_eq!(bounds(rect), bounds_expected);
+            let mut pixels = Vec::new();
+            flate2::read::DeflateDecoder::new(&rect.4[..]).read_to_end(&mut pixels).unwrap();
+            assert_eq!(pixels, rgba.repeat(6));
         }
     }
 

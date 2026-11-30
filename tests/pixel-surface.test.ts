@@ -27,7 +27,7 @@ after(async () => {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** A pane's grid, as wterm's renderer owns it, with a pixel surface on it. */
-async function pane() {
+async function pane(onPainted = () => {}) {
   const { Renderer } = await import("@wterm/dom");
   const { PixelSurface } = await import("../src/terminal/pixel-surface.ts");
   const grid = window.document.createElement("div") as unknown as HTMLElement;
@@ -35,7 +35,7 @@ async function pane() {
   window.document.body.appendChild(grid as never);
   const renderer = new Renderer(grid);
   renderer.setup(80, 24);
-  const surface = new PixelSurface(grid, () => {});
+  const surface = new PixelSurface(grid, onPainted);
   const canvas = () => grid.querySelector("canvas.pixel-surface");
   return { grid, renderer, surface, canvas };
 }
@@ -59,4 +59,32 @@ test("a disposed surface stays gone when wterm sets the grid up again", async ()
   renderer.setup(100, 30);
   await settle();
   assert.ok(canvas() === null, "no canvas comes back");
+});
+
+test("a hidden document holds pixel acknowledgements until the pane is visible again", async () => {
+  let painted = 0;
+  const { surface } = await pane(() => { painted++; });
+  const doc = window.document;
+  const visibility = (value: DocumentVisibilityState) => {
+    Object.defineProperty(doc, "visibilityState", { configurable: true, value });
+    doc.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  try {
+    visibility("hidden");
+    surface.push(new ArrayBuffer(0));
+    surface.push(new ArrayBuffer(0));
+    await settle();
+    assert.equal(painted, 0);
+
+    surface.setVisible(false);
+    visibility("visible");
+    assert.equal(painted, 0);
+    surface.setVisible(true);
+    assert.equal(painted, 2);
+    visibility("visible");
+    assert.equal(painted, 2);
+  } finally {
+    surface.dispose();
+    Reflect.deleteProperty(doc, "visibilityState");
+  }
 });

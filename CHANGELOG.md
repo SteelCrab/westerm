@@ -4,9 +4,18 @@ All notable changes to westerm are listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-01
+
 ### Added
 
-- Release files have build attestations; check one with `gh attestation verify <file> --repo SteelCrab/westerm`.
+- Verify the build attestation for each release file with `gh attestation verify <file> --repo SteelCrab/westerm`.
+
+### Changed
+
+- Hidden browser tabs pause pixel delivery and resume when visible. In a five-second macOS benchmark, CPU time fell 90.0%, average CPU power fell 96.3%, and memory fell 10.9%.
+- During a 120-frame 1080p stream, peak host memory fell 30.6% with raw frames and 53.5% with compressed frames on macOS.
+- See [the benchmark results](https://github.com/SteelCrab/westerm/pull/81) for visible tabs, idle agents, shell replay, and the measurement method.
+- Open shells restart once after this update. Westerm restores their screens.
 
 ## [0.5.0] - 2026-11-13
 
@@ -199,7 +208,8 @@ The first release.
 - Video in terminal-browser is choppy.
 - The macOS app is not notarized, so macOS asks for approval on first open.
 
-[Unreleased]: https://github.com/SteelCrab/westerm/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/SteelCrab/westerm/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/SteelCrab/westerm/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/SteelCrab/westerm/compare/v0.4.5...v0.5.0
 [0.4.5]: https://github.com/SteelCrab/westerm/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/SteelCrab/westerm/compare/v0.4.3...v0.4.4

@@ -27,7 +27,7 @@ use crate::git;
 use crate::i18n::Lang;
 use crate::pixels::{PixelStream, KIND_TEXT};
 use crate::protocol::{
-    AttachMode, ClientMessage, Launch, PixelCodec, Place, PtySize, ServerMessage, SessionKind, CLOSE_TAKEN_OVER,
+    AgentStatus, AttachMode, ClientMessage, Launch, PixelCodec, Place, PtySize, ServerMessage, SessionKind, CLOSE_TAKEN_OVER,
     FLOW_HIGH_WATER, FLOW_LOW_WATER,
 };
 use crate::screen::{agent_notice, restored_notice, Screen};
@@ -40,8 +40,6 @@ const READ_CHUNK: usize = 64 * 1024;
 const REPLAY_CHUNK: usize = 64 * 1024;
 /// How often a shell looks for an AI agent in its foreground.
 const AGENT_POLL: Duration = Duration::from_secs(1);
-/// Rows above the last text where agents show their status line and questions.
-const AGENT_ROWS: usize = 16;
 /// A restored shell gets its agent's resume command once it printed and then
 /// stayed quiet this long (its prompt is up)…
 const RESUME_QUIET: Duration = Duration::from_millis(300);
@@ -563,11 +561,12 @@ impl Session {
         self.resize(size);
         let Some(viewer) = &self.viewer else { return };
         if let Some(screen) = &self.screen {
-            let bytes = screen.replay();
-            for chunk in bytes.chunks(REPLAY_CHUNK) {
-                viewer.send(Message::Binary(Bytes::copy_from_slice(chunk)));
-            }
+            let mut bytes = Bytes::from(screen.replay());
             self.in_flight += bytes.len() as u64;
+            while !bytes.is_empty() {
+                let chunk = bytes.split_to(bytes.len().min(REPLAY_CHUNK));
+                viewer.send(Message::Binary(chunk));
+            }
         }
         for bytes in self.held.take().unwrap_or_default() {
             viewer.send(Message::Binary(bytes));
@@ -631,7 +630,7 @@ impl Session {
         if changes.state {
             self.send_agent();
         }
-        if self.refresh_place() {
+        if self.viewer.is_some() && self.refresh_place() {
             self.send_place();
         }
     }
@@ -668,9 +667,9 @@ impl Session {
         let report = (record.kind == crate::protocol::AgentKind::Claude)
             .then(|| agent::read_claude_report(agent::claude_home(), leader))
             .flatten();
-        let last = self.screen.as_ref().map(|screen| screen.last_text(AGENT_ROWS)).unwrap_or_default();
+        let status = self.screen.as_mut().map_or(AgentStatus::Idle, Screen::agent_status);
         let cwd = process_cwd(leader).map(|cwd| cwd.to_string_lossy().into_owned());
-        Some(agent::look(record, leader, cwd, report, &last))
+        Some(agent::look(record, leader, cwd, report, status))
     }
 
     /// The leader of the terminal's foreground process group, unless that is

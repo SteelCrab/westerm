@@ -7,7 +7,7 @@ import { paintPixelUpdate, parsePixelUpdate } from "./pixel-update.ts";
  *
  * A Worker draws on an OffscreenCanvas, so the page's main thread only hands
  * buffers over. Without OffscreenCanvas it draws here. `onPainted` runs once
- * per update; while the pane is hidden it waits, so the host stops sending
+ * per update; while the pane or its document is hidden it waits, so the host stops sending
  * and keeps only the newest changes.
  */
 export class PixelSurface {
@@ -36,6 +36,7 @@ export class PixelSurface {
       if (this.canvas.parentNode !== container) container.appendChild(this.canvas);
     });
     this.observer.observe(container, { childList: true });
+    this.canvas.ownerDocument.addEventListener("visibilitychange", this.flushPainted);
     this.worker = this.startWorker();
     if (!this.worker) this.context = this.canvas.getContext("2d");
   }
@@ -65,11 +66,12 @@ export class PixelSurface {
 
   setVisible(visible: boolean): void {
     this.visible = visible;
-    if (!visible) return;
-    for (; this.held > 0; this.held--) this.onPainted();
+    this.flushPainted();
   }
 
   dispose(): void {
+    this.visible = false;
+    this.canvas.ownerDocument.removeEventListener("visibilitychange", this.flushPainted);
     this.observer.disconnect();
     this.worker?.terminate();
     this.canvas.remove();
@@ -92,9 +94,17 @@ export class PixelSurface {
   }
 
   private painted(): void {
-    if (this.visible) this.onPainted();
-    else this.held++;
+    this.held++;
+    this.flushPainted();
   }
+
+  private readonly flushPainted = (): void => {
+    if (!this.visible || this.canvas.ownerDocument.visibilityState === "hidden") return;
+    while (this.held > 0) {
+      this.held--;
+      this.onPainted();
+    }
+  };
 
   /** CSS size of the frame. The canvas's own size follows each update. */
   private fit(width: number, height: number): void {
