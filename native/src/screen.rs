@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use vt100::capture::{BasicFormattedCaptureRange, BasicFormattedCaptureState};
 
 use crate::i18n::Lang;
-use crate::protocol::PtySize;
+use crate::protocol::{AgentStatus, PtySize};
 
 /// Rows of history kept and replayed.
 pub const HISTORY_LINES: usize = 5000;
@@ -16,6 +16,7 @@ pub const SAVED_LINES: usize = 1000;
 
 pub struct Screen {
     parser: vt100::Parser,
+    agent_status: Option<AgentStatus>,
 }
 
 fn dims(size: PtySize) -> (NonZeroU16, NonZeroU16) {
@@ -25,27 +26,30 @@ fn dims(size: PtySize) -> (NonZeroU16, NonZeroU16) {
 impl Screen {
     pub fn new(size: PtySize) -> Self {
         let (rows, cols) = dims(size);
-        Self { parser: vt100::Parser::new(rows, cols, HISTORY_LINES) }
+        Self { parser: vt100::Parser::new(rows, cols, HISTORY_LINES), agent_status: None }
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
+        self.agent_status = None;
         self.parser.process(bytes);
     }
 
     pub fn resize(&mut self, size: PtySize) {
         let (rows, cols) = dims(size);
-        self.parser.screen_mut().set_size(rows, cols);
+        if (rows, cols) != self.parser.screen().size() {
+            self.agent_status = None;
+            self.parser.screen_mut().set_size(rows, cols);
+        }
     }
 
     /// Bytes that rebuild this screen, history first, in a fresh terminal of
     /// the same size: rows, colors, cursor, and input modes.
     pub fn replay(&self) -> Vec<u8> {
         let screen = self.parser.screen();
-        let mut out = String::new();
         if screen.alternate_screen() {
             // A full-screen program: its own screen only; the normal screen
             // behind it is not kept by the parser.
-            out.push_str("\x1b[?1049h");
+            let mut out = String::from("\x1b[?1049h");
             out.push_str(&screen.state_formatted());
             return out.into_bytes();
         }
@@ -53,7 +57,7 @@ impl Screen {
         let mut body = String::new();
         // Writing into a String cannot fail.
         let _ = screen.write_contents_formatted_basic(&mut body, BasicFormattedCaptureRange::Full(&mut state));
-        out.push_str(&body.replace('\n', "\r\n"));
+        let mut out = body.replace('\n', "\r\n");
         out.push_str("\x1b[m");
         let (row, col) = screen.cursor_position();
         let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
@@ -65,11 +69,18 @@ impl Screen {
         out.into_bytes()
     }
 
+    /// Classify the last 16 rows once per screen change. Polls still read live process reports.
+    pub fn agent_status(&mut self) -> AgentStatus {
+        *self.agent_status.get_or_insert_with(|| {
+            let last = Self::last_text(self.parser.screen(), 16);
+            crate::host::agent::screen_status(&last)
+        })
+    }
+
     /// Up to `count` rows in view as plain text, ending at the last row with
     /// text: where an agent shows its status line and its questions, also
     /// before its output reaches the bottom of the screen.
-    pub fn last_text(&self, count: usize) -> String {
-        let screen = self.parser.screen();
+    fn last_text(screen: &vt100::Screen, count: usize) -> String {
         let rows: Vec<String> = screen.rows(0, screen.size().1.get()).collect();
         let end = rows.iter().rposition(|row| !row.trim().is_empty()).map_or(0, |last| last + 1);
         rows[end.saturating_sub(count)..end].join("\n")
@@ -86,9 +97,10 @@ impl Screen {
         let mut body = String::new();
         let _ = screen.write_contents_formatted_basic(&mut body, BasicFormattedCaptureRange::Full(&mut state));
         let trimmed = body.trim_end();
-        let lines: Vec<&str> = trimmed.split('\n').collect();
-        let start = lines.len().saturating_sub(SAVED_LINES);
-        Some(format!("{}\x1b[m", lines[start..].join("\r\n")))
+        let start = trimmed.rmatch_indices('\n').nth(SAVED_LINES - 1).map_or(0, |(at, _)| at + 1);
+        let mut saved = trimmed[start..].replace('\n', "\r\n");
+        saved.push_str("\x1b[m");
+        Some(saved)
     }
 }
 
@@ -147,12 +159,22 @@ mod tests {
     fn last_text_ends_at_the_last_row_with_text() {
         let mut screen = Screen::new(SIZE);
         screen.process(b"one\r\ntwo\r\n* esc to interrupt");
-        assert_eq!(screen.last_text(2), "two\n* esc to interrupt", "the empty bottom row is skipped");
-        assert_eq!(screen.last_text(99).lines().count(), 3);
+        assert_eq!(Screen::last_text(screen.parser.screen(), 2), "two\n* esc to interrupt", "the empty bottom row is skipped");
+        assert_eq!(Screen::last_text(screen.parser.screen(), 99).lines().count(), 3);
+        assert_eq!(screen.agent_status(), AgentStatus::Working);
         screen.process(b"\x1b[2J");
-        assert_eq!(screen.last_text(5), "");
+        assert_eq!(screen.agent_status(), AgentStatus::Idle);
         assert!(agent_notice("Codex", None, Lang::En).contains("Resuming Codex"));
         assert!(agent_notice("Claude Code", Some("9f00f957-d4e0"), Lang::Ko).contains("Claude Code · 9f00f957"));
+    }
+
+    #[test]
+    fn agent_status_follows_height_changes_without_new_output() {
+        let mut screen = Screen::new(SIZE);
+        screen.process(b"esc to interrupt\r\ntwo\r\nthree\r\nfour");
+        assert_eq!(screen.agent_status(), AgentStatus::Working);
+        screen.resize(PtySize { rows: 2, ..SIZE });
+        assert_eq!(screen.agent_status(), AgentStatus::Idle);
     }
 
     #[test]

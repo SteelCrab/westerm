@@ -6,6 +6,7 @@
 //! taken, so many commands in one frame cost one composition.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Most rectangles one update carries; more are merged into their bounds.
 pub const MAX_RECTS: usize = 16;
@@ -92,7 +93,7 @@ impl Rect {
 struct Stored {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
     /// Every pixel has alpha 255: it is copied, not blended.
     opaque: bool,
     seq: u64,
@@ -106,7 +107,7 @@ struct Shown {
 pub struct Canvas {
     grid: Grid,
     budget: usize,
-    frame: Vec<u8>,
+    frame: Arc<Vec<u8>>,
     images: HashMap<u32, Stored>,
     /// Bottom to top: by z, then by age.
     shown: Vec<Shown>,
@@ -124,7 +125,7 @@ impl Canvas {
         let mut canvas = Self {
             grid,
             budget,
-            frame: Vec::new(),
+            frame: Arc::default(),
             images: HashMap::new(),
             shown: Vec::new(),
             dirty: Vec::new(),
@@ -150,7 +151,7 @@ impl Canvas {
         let opaque = image.rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 255);
         self.used += image.rgba.len();
         self.seq += 1;
-        let stored = Stored { width: image.width, height: image.height, rgba: image.rgba, opaque, seq: self.seq };
+        let stored = Stored { width: image.width, height: image.height, rgba: Arc::new(image.rgba), opaque, seq: self.seq };
         self.images.insert(id, stored);
         self.evict(id);
     }
@@ -195,7 +196,7 @@ impl Canvas {
         }
         self.grid = grid;
         let (width, height) = self.size();
-        self.frame = vec![0; width as usize * height as usize * 4];
+        self.frame = Arc::new(vec![0; width as usize * height as usize * 4]);
         // Areas taken from the old frame no longer exist.
         self.done.clear();
         self.dirty = vec![Rect { x: 0, y: 0, w: width, h: height }];
@@ -222,27 +223,27 @@ impl Canvas {
         !self.done.is_empty()
     }
 
-    /// The finished areas with their pixels.
-    pub fn take_finished(&mut self) -> Vec<(Rect, Vec<u8>)> {
-        let (width, _) = self.size();
+    pub fn take_finished(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.done)
-            .into_iter()
-            .map(|rect| {
-                let mut pixels = Vec::with_capacity(rect.area() as usize * 4);
-                for y in rect.y..rect.bottom() {
-                    let from = (y as usize * width as usize + rect.x as usize) * 4;
-                    pixels.extend_from_slice(&self.frame[from..from + rect.w as usize * 4]);
-                }
-                (rect, pixels)
-            })
-            .collect()
     }
 
-    /// Finishes the frame and takes it.
+    /// Full-width rectangles are contiguous. Narrow ones borrow one row at a time.
+    pub fn pixel_slices(&self, rect: Rect) -> impl Iterator<Item = &[u8]> {
+        let stride = self.size().0 as usize * 4;
+        let row_bytes = rect.w as usize * 4;
+        let first = rect.y as usize * stride + rect.x as usize * 4;
+        let len = (rect.h as usize - 1) * stride + row_bytes;
+        let (step, take) = if row_bytes == stride { (len, len) } else { (stride, row_bytes) };
+        self.frame[first..first + len].chunks(step).map(move |row| &row[..take])
+    }
+
     #[cfg(test)]
-    pub fn take_dirty(&mut self) -> Vec<(Rect, Vec<u8>)> {
+    fn take_dirty(&mut self) -> Vec<(Rect, Vec<u8>)> {
         self.finish_frame();
         self.take_finished()
+            .into_iter()
+            .map(|rect| (rect, self.pixel_slices(rect).flatten().copied().collect()))
+            .collect()
     }
 
     /// Where a placement shows, cut to the frame.
@@ -305,17 +306,30 @@ impl Canvas {
     /// Redraws one area of the frame from the placements, bottom to top,
     /// starting at the highest opaque one that covers all of it.
     fn compose(&mut self, rect: Rect) {
-        let (width, _) = self.size();
+        let (width, height) = self.size();
+        // An opaque, uncropped image covering the entire frame is already composed.
+        // Keep its storage until a later patch needs a writable frame.
+        if rect.w == width && rect.h == height
+            && let Some(top) = self.shown.last()
+            && self.rect_of(&top.place) == Some(rect)
+        {
+            let image = &self.images[&top.place.image];
+            if image.opaque && image.width == width && image.height == height {
+                self.frame = Arc::clone(&image.rgba);
+                return;
+            }
+        }
         let width = width as usize;
         let rects: Vec<Option<Rect>> = self.shown.iter().map(|shown| self.rect_of(&shown.place)).collect();
         let start = (0..self.shown.len()).rev().find(|&i| {
             let image = &self.images[&self.shown[i].place.image];
             image.opaque && rects[i].is_some_and(|shown| shown.contains(&rect))
         });
+        let frame = Arc::make_mut(&mut self.frame);
         if start.is_none() {
             for y in rect.y..rect.bottom() {
                 let from = (y as usize * width + rect.x as usize) * 4;
-                self.frame[from..from + rect.w as usize * 4].fill(0);
+                frame[from..from + rect.w as usize * 4].fill(0);
             }
         }
         let from = start.unwrap_or(0);
@@ -331,7 +345,7 @@ impl Canvas {
                 let from = (src_y * image.width as usize + src_x) * 4;
                 let source = &image.rgba[from..from + area.w as usize * 4];
                 let to = (y as usize * width + area.x as usize) * 4;
-                let target = &mut self.frame[to..to + area.w as usize * 4];
+                let target = &mut frame[to..to + area.w as usize * 4];
                 if image.opaque {
                     target.copy_from_slice(source);
                 } else {
@@ -453,6 +467,23 @@ mod tests {
         assert_eq!(mirror.color(23, 14), RED);
         assert_eq!(mirror.color(24, 15), RED);
         assert!(!canvas.is_dirty());
+    }
+
+    #[test]
+    fn patching_a_full_frame_preserves_the_stored_background() {
+        let mut canvas = Canvas::new(grid(), 1 << 20);
+        let mut mirror = Mirror::new(&canvas);
+        canvas.transmit(1, solid(40, 20, GREEN));
+        canvas.place(at(1, 0, 0, 0, 0, 0));
+        mirror.apply(&mut canvas);
+        canvas.transmit(2, solid(2, 2, RED));
+        canvas.place(at(2, 0, 1, 0, 0, 1));
+        mirror.apply(&mut canvas);
+        assert_eq!(mirror.color(10, 0), RED);
+        assert_eq!(mirror.color(0, 0), GREEN);
+        canvas.delete(Some(2), None, true);
+        mirror.apply(&mut canvas);
+        assert_eq!(mirror.color(10, 0), GREEN);
     }
 
     #[test]

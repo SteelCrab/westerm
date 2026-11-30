@@ -366,21 +366,21 @@ const WORKING: &[&str] = &["esc to interrupt", "(esc to cancel,"];
 
 /// Reads the last rows of an agent's screen: its status line while it works
 /// and its questions, which win.
-pub fn screen_status(last: &str) -> Option<AgentStatus> {
+pub fn screen_status(last: &str) -> AgentStatus {
     let text = last.to_lowercase();
     if QUESTIONS.iter().any(|question| text.contains(question)) {
-        Some(AgentStatus::Waiting)
+        AgentStatus::Waiting
     } else if WORKING.iter().any(|working| text.contains(working)) {
-        Some(AgentStatus::Working)
+        AgentStatus::Working
     } else {
-        None
+        AgentStatus::Idle
     }
 }
 
 /// One look at an agent found by `identify` in process `pid`: Claude's report
 /// and the last rows of the screen give its status, and Claude's report its
 /// conversation and version.
-pub fn look(mut record: AgentRecord, pid: u32, cwd: Option<String>, claude: Option<ClaudeReport>, last: &str) -> Seen {
+pub fn look(mut record: AgentRecord, pid: u32, cwd: Option<String>, claude: Option<ClaudeReport>, screen: AgentStatus) -> Seen {
     let mut reported = None;
     let mut version = None;
     if record.kind == AgentKind::Claude
@@ -393,8 +393,7 @@ pub fn look(mut record: AgentRecord, pid: u32, cwd: Option<String>, claude: Opti
         }
     }
     // The more urgent of the report and the screen: a question, then work.
-    let screen = screen_status(last);
-    let either = |status| reported == Some(status) || screen == Some(status);
+    let either = |status| reported == Some(status) || screen == status;
     let status = [AgentStatus::Waiting, AgentStatus::Working].into_iter().find(|&status| either(status)).unwrap_or(AgentStatus::Idle);
     Seen { record, status, pid, cwd, version }
 }
@@ -511,7 +510,7 @@ mod tests {
     const ID: &str = "9f00f957-d4e0-4b3b-a88c-a76633c0e762";
 
     fn look_at(record: AgentRecord, claude: Option<ClaudeReport>, last: &str) -> Seen {
-        look(record, 7, None, claude, last)
+        look(record, 7, None, claude, screen_status(last))
     }
 
     fn observe(tracker: &mut Tracker, seen: Option<Seen>) -> Changes {
@@ -625,13 +624,13 @@ mod tests {
 
     #[test]
     fn gemini_screens_tell_work_and_questions() {
-        assert_eq!(screen_status("⠋ Thinking (esc to cancel, 3s)"), Some(AgentStatus::Working));
-        assert_eq!(screen_status("Allow execution of [Shell]?"), Some(AgentStatus::Waiting));
-        assert_eq!(screen_status("Apply this change?"), Some(AgentStatus::Waiting));
-        assert_eq!(screen_status("Do you want to proceed?"), Some(AgentStatus::Waiting));
-        assert_eq!(screen_status("Allow execution of [Shell]?\n(esc to cancel, 3s)"), Some(AgentStatus::Waiting), "a question wins");
+        assert_eq!(screen_status("⠋ Thinking (esc to cancel, 3s)"), AgentStatus::Working);
+        assert_eq!(screen_status("Allow execution of [Shell]?"), AgentStatus::Waiting);
+        assert_eq!(screen_status("Apply this change?"), AgentStatus::Waiting);
+        assert_eq!(screen_status("Do you want to proceed?"), AgentStatus::Waiting);
+        assert_eq!(screen_status("Allow execution of [Shell]?\n(esc to cancel, 3s)"), AgentStatus::Waiting, "a question wins");
         let dialog = "Enter to select · ↑/↓ to navigate · Esc to cancel";
-        assert_eq!(screen_status(dialog), None, "another agent's dialog hint is not work");
+        assert_eq!(screen_status(dialog), AgentStatus::Idle, "another agent's dialog hint is not work");
         assert_eq!(AgentKind::Gemini.label(), "Gemini CLI");
     }
 
