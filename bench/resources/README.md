@@ -2,7 +2,7 @@
 
 Build two release binaries with the same toolchain and lockfile. In each checkout, run `npm ci` and `npm run build`. Keep each `native/target/release/westerm` executable at a separate path.
 
-On Apple silicon with macOS, the Command Line Tools and uv, run the same copy of this driver against both binaries. For example:
+On Apple silicon with macOS, the Command Line Tools and uv, run the same copy of this driver against both binaries. These commands measure local pixel updates.
 
 ```sh
 uv run bench/resources/host.py /path/to/before raw
@@ -21,7 +21,7 @@ The driver reports the host's user plus system CPU time in milliseconds. Average
 
 ## Dashboard and browser
 
-With Google Chrome installed, run the desktop-sized web dashboard against each release:
+With Google Chrome installed, run the web dashboard against each release.
 
 ```sh
 uv run bench/resources/dashboard.py /path/to/before
