@@ -17,6 +17,10 @@ All notable changes to westerm are listed here. The format follows [Keep a Chang
 - See [the benchmark results](https://github.com/SteelCrab/westerm/pull/81) for visible tabs, idle agents, shell replay, and the measurement method.
 - Open shells restart once after this update. Westerm restores their screens.
 
+### Changed
+
+- The plugin list (**Browse**) comes from [`westerm-dev/plugins`](https://github.com/westerm-dev/plugins).
+
 ## [0.5.0] - 2026-11-13
 
 ### Added
